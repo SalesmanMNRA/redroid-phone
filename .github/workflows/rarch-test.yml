@@ -25,7 +25,7 @@ jobs:
       - name: Install adb
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq android-tools-adb curl
+          sudo apt-get install -y -qq android-tools-adb curl aapt
 
       - name: Load binder
         run: |
@@ -73,30 +73,30 @@ jobs:
           OUT=publish.txt
           { echo "apk_url: $APK_URL"; } > $OUT
           if ! curl -fsSL --retry 2 -o app.apk "$APK_URL"; then
-            echo "verdict: DOWNLOAD_FAILED" >> $OUT; else
+            echo "verdict: DOWNLOAD_FAILED" >> $OUT
+          else
             echo "apk_bytes: $(stat -c%s app.apk)" >> $OUT
             echo "install: $(adb -s $DEVICE install -r app.apk 2>&1 | tail -n 2)" >> $OUT
-            PKG=$(adb -s $DEVICE shell pm list packages | tr -d '\r' | grep -i rarch | head -n1 | cut -d: -f2)
-            [ -z "$PKG" ] && PKG=$(adb -s $DEVICE shell pm list packages | tr -d '\r' | grep -i pto | head -n1 | cut -d: -f2)
+            PKG=$(aapt dump badging app.apk 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)
+            ACT=$(aapt dump badging app.apk 2>/dev/null | sed -n "s/^launchable-activity: name='\([^']*\)'.*/\1/p" | head -n1)
             echo "package: $PKG" >> $OUT
-            ACT=$(adb -s $DEVICE shell cmd package resolve-activity --brief "$PKG" | tr -d '\r' | tail -n1)
             echo "activity: $ACT" >> $OUT
-            adb -s $DEVICE shell am start -W -n "$ACT" > launch.log 2>&1
+            adb -s $DEVICE shell am start -W -n "$PKG/$ACT" > launch.log 2>&1
             tail -n 20 launch.log >> $OUT
             sleep "$WAIT"
             PID=$(adb -s $DEVICE shell pidof "$PKG" | tr -d '\r')
             if [ -n "$PID" ]; then echo "verdict: RUNNING pid=$PID" >> $OUT; else echo "verdict: CRASHED_OR_EXITED" >> $OUT; fi
             echo "--- logcat app ---" >> $OUT
-            adb -s $DEVICE logcat -d | grep -iE "rarch|pto|mta|gtasa|AndroidRuntime|FATAL|DEBUG   |libc    " | tail -n 200 >> $OUT
+            adb -s $DEVICE logcat -d | grep -iE "rarch|persianteam|mta|gtasa|AndroidRuntime|FATAL|libc    " | tail -n 250 >> $OUT
             echo "--- app files ---" >> $OUT
             adb -s $DEVICE shell "ls -l /sdcard/Android/data/$PKG/files 2>/dev/null" >> $OUT
-            adb -s $DEVICE shell "cat /sdcard/Android/data/$PKG/files/pto.log 2>/dev/null" | tail -n 200 >> $OUT
-            adb -s $DEVICE shell "cat /sdcard/pto.log 2>/dev/null" | tail -n 200 >> $OUT
+            adb -s $DEVICE shell "run-as $PKG ls -l files 2>/dev/null" >> $OUT
+            adb -s $DEVICE shell "cat /sdcard/Android/data/$PKG/files/pto.log 2>/dev/null" | tail -n 250 >> $OUT
             adb -s $DEVICE exec-out screencap -p > screen.png 2>/dev/null
             echo "screen_bytes: $(stat -c%s screen.png 2>/dev/null)" >> $OUT
           fi
           curl -s -m 60 -X PUT --data-binary @$OUT -H "filename: publish.txt" "https://filebin.net/rarchverdict/publish.txt" || true
-          tail -n 40 $OUT
+          tail -n 60 $OUT
 
       - name: Stop Redroid
         if: always()
