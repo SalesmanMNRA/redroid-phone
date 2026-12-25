@@ -1,0 +1,103 @@
+name: Rarch phone test
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: Direct HTTPS APK URL
+        required: true
+      wait_seconds:
+        description: Seconds to wait after launch
+        default: "200"
+
+permissions:
+  contents: read
+
+jobs:
+  test-apk:
+    name: Boot Redroid ARM64 and run Rarch
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      REDROID_IMAGE: redroid/redroid:13.0.0_64only-latest
+      DEVICE: localhost:5555
+    steps:
+      - name: Install adb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq android-tools-adb curl
+
+      - name: Load binder
+        run: |
+          set -e
+          sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          USE_MEMFD=false
+          if ! sudo modprobe ashmem_linux 2>/dev/null; then USE_MEMFD=true; fi
+          echo "USE_MEMFD=$USE_MEMFD" >> "$GITHUB_ENV"
+          if [ ! -e /dev/binder ]; then
+            sudo mkdir -p /dev/binderfs
+            sudo mount -t binder binder /dev/binderfs || true
+          fi
+          ls -l /dev/binder* 2>/dev/null || true
+          if [ ! -e /dev/binder ] && [ ! -e /dev/binderfs/binder ]; then exit 1; fi
+
+      - name: Start Redroid
+        run: |
+          ARGS="androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=320"
+          if [ "${USE_MEMFD:-false}" = "true" ]; then ARGS="$ARGS androidboot.use_memfd=true"; fi
+          docker run -d --rm --name redroid --privileged --pull always -v "$PWD/redroid-data:/data" -p 5555:5555 "$REDROID_IMAGE" $ARGS
+          sleep 5
+          docker ps
+
+      - name: Wait for boot
+        run: |
+          set -e
+          OK=""
+          for i in $(seq 1 60); do
+            adb connect "$DEVICE" >/dev/null 2>&1 || true
+            B=$(adb -s "$DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$B" = "1" ]; then OK=1; break; fi
+            sleep 5
+          done
+          if [ -z "$OK" ]; then docker logs redroid 2>&1 | tail -n 80 || true; exit 1; fi
+          adb -s "$DEVICE" wait-for-device
+          adb -s "$DEVICE" logcat -c
+
+      - name: Download install launch and publish log
+        if: always()
+        run: |
+          set +e
+          APK_URL="${{ inputs.apk_url }}"
+          WAIT="${{ inputs.wait_seconds }}"
+          OUT=publish.txt
+          { echo "apk_url: $APK_URL"; } > $OUT
+          if ! curl -fsSL --retry 2 -o app.apk "$APK_URL"; then
+            echo "verdict: DOWNLOAD_FAILED" >> $OUT; else
+            echo "apk_bytes: $(stat -c%s app.apk)" >> $OUT
+            echo "install: $(adb -s $DEVICE install -r app.apk 2>&1 | tail -n 2)" >> $OUT
+            PKG=$(adb -s $DEVICE shell pm list packages | tr -d '\r' | grep -i rarch | head -n1 | cut -d: -f2)
+            [ -z "$PKG" ] && PKG=$(adb -s $DEVICE shell pm list packages | tr -d '\r' | grep -i pto | head -n1 | cut -d: -f2)
+            echo "package: $PKG" >> $OUT
+            ACT=$(adb -s $DEVICE shell cmd package resolve-activity --brief "$PKG" | tr -d '\r' | tail -n1)
+            echo "activity: $ACT" >> $OUT
+            adb -s $DEVICE shell am start -W -n "$ACT" > launch.log 2>&1
+            tail -n 20 launch.log >> $OUT
+            sleep "$WAIT"
+            PID=$(adb -s $DEVICE shell pidof "$PKG" | tr -d '\r')
+            if [ -n "$PID" ]; then echo "verdict: RUNNING pid=$PID" >> $OUT; else echo "verdict: CRASHED_OR_EXITED" >> $OUT; fi
+            echo "--- logcat app ---" >> $OUT
+            adb -s $DEVICE logcat -d | grep -iE "rarch|pto|mta|gtasa|AndroidRuntime|FATAL|DEBUG   |libc    " | tail -n 200 >> $OUT
+            echo "--- app files ---" >> $OUT
+            adb -s $DEVICE shell "ls -l /sdcard/Android/data/$PKG/files 2>/dev/null" >> $OUT
+            adb -s $DEVICE shell "cat /sdcard/Android/data/$PKG/files/pto.log 2>/dev/null" | tail -n 200 >> $OUT
+            adb -s $DEVICE shell "cat /sdcard/pto.log 2>/dev/null" | tail -n 200 >> $OUT
+            adb -s $DEVICE exec-out screencap -p > screen.png 2>/dev/null
+            echo "screen_bytes: $(stat -c%s screen.png 2>/dev/null)" >> $OUT
+          fi
+          curl -s -m 60 -X PUT --data-binary @$OUT -H "filename: publish.txt" "https://filebin.net/rarchverdict/publish.txt" || true
+          tail -n 40 $OUT
+
+      - name: Stop Redroid
+        if: always()
+        run: docker rm -f redroid || true
