@@ -9,6 +9,9 @@ on:
       wait_seconds:
         description: Seconds to wait after launch
         default: "200"
+      test_start:
+        description: Set 1 to start the engine without a tap (TEST_START flag)
+        default: "0"
 
 permissions:
   contents: read
@@ -81,7 +84,10 @@ jobs:
             ACT=$(aapt dump badging app.apk 2>/dev/null | sed -n "s/^launchable-activity: name='\([^']*\)'.*/\1/p" | head -n1)
             echo "package: $PKG" >> $OUT
             echo "activity: $ACT" >> $OUT
-            adb -s $DEVICE shell am start -W -n "$PKG/$ACT" > launch.log 2>&1
+            EXTRA=""
+            if [ "${{ inputs.test_start }}" = "1" ]; then EXTRA="--ei com.persianteam.online.TEST_START 1"; fi
+            echo "test_start: ${{ inputs.test_start }}" >> $OUT
+            adb -s $DEVICE shell am start -W $EXTRA -n "$PKG/$ACT" > launch.log 2>&1
             tail -n 20 launch.log >> $OUT
             sleep "$WAIT"
             PID=$(adb -s $DEVICE shell pidof "$PKG" | tr -d '\r')
